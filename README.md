@@ -114,6 +114,10 @@ Upstream's build plays; the fork's SDK patches have not been built or run on Lin
 
 Upstream's build plays on a jailbroken PS5; the fork's patches have not been built or run on a console. Steps: [docs/building.md](docs/building.md#ps5).
 
+### Android
+
+An Android host/port project lives in [`android/`](android/README.md): it builds an installable APK (NDK native core, game-data validation, aspect-ratio port, `mcla.toml` editor, Vulkan presentation probe) with `cd android && ./scripts/build_apk.sh`. The recompiled game runtime itself still needs the user's own disc image and an Android cross-build of ReXGlue; the audited SDK gaps are in [`android/port/README.md`](android/port/README.md).
+
 ## Known issues
 
 - The fork has not been tried on discrete AMD cards, Vega-based Ryzen graphics, Intel graphics, Linux or the PS5.
