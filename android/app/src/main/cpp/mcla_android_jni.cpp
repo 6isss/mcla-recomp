@@ -15,6 +15,11 @@
 #include "android_vulkan.h"
 #include "mcla_android_core.h"
 
+#if defined(MCLA_ANDROID_WITH_RUNTIME) && MCLA_ANDROID_WITH_RUNTIME
+extern "C" int MclaAndroidRunGame(ANativeWindow* window, const char* game_dir,
+                                  const char* config_path);
+#endif
+
 namespace {
 
 constexpr const char* kLogTag = "MclaAndroid";
@@ -197,8 +202,6 @@ Java_com_mcla_android_NativeBridge_nativeRunGame(JNIEnv* env, jclass, jobject js
   if (!jsurface) return ToJString(env, "错误: Surface 尚未创建");
   ANativeWindow* window = ANativeWindow_fromSurface(env, jsurface);
   if (!window) return ToJString(env, "错误: ANativeWindow_fromSurface 失败");
-  extern int MclaAndroidRunGame(ANativeWindow * window, const char* game_dir,
-                                const char* config_path);
   const int code = MclaAndroidRunGame(window, game_dir.c_str(), config_path.c_str());
   ANativeWindow_release(window);
   return ToJString(env, code == 0 ? std::string("游戏运行时已正常退出")

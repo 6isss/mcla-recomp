@@ -1,0 +1,786 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9b3cdf5..4083869 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -116,7 +116,7 @@ endfunction()
+ 
+ if(NOT WIN32)
+     # Use appropriate code model based on architecture
+-    if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64" AND NOT APPLE)
++    if(CMAKE_SYSTEM_PROCESSOR MATCHES "AMD64|x86_64" AND NOT APPLE AND NOT ANDROID)
+         # Large code model on Linux x86_64 for linking with very large recompiled executables (35MB+).
+         # macOS uses small: the ld64 linker on macOS 15+ rejects text relocations produced
+         # by -mcmodel=large, and macOS maps binaries in the low address space so ±2GB is sufficient.
+@@ -149,7 +149,16 @@ if(APPLE AND CMAKE_OSX_ARCHITECTURES)
+     list(GET CMAKE_OSX_ARCHITECTURES 0 REX_TARGET_PROCESSOR)
+ endif()
+ 
+-if(WIN32)
++if(ANDROID)
++    if(REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
++        set(REX_PLATFORM "android-arm64")
++    elseif(REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
++        set(REX_PLATFORM "android-x86_64")
++    else()
++        message(FATAL_ERROR "Unsupported Android architecture: ${REX_TARGET_PROCESSOR}")
++    endif()
++    add_compile_definitions(REX_PLATFORM_ANDROID=1 REX_PLATFORM_LINUX=1)
++elseif(WIN32)
+     if(REX_TARGET_PROCESSOR MATCHES "AMD64|x86_64")
+         set(REX_PLATFORM "win-amd64")
+     elseif(REX_TARGET_PROCESSOR MATCHES "aarch64|ARM64|arm64")
+diff --git a/cmake/rexglue_helpers.cmake b/cmake/rexglue_helpers.cmake
+index 41e6dce..ff7e24a 100644
+--- a/cmake/rexglue_helpers.cmake
++++ b/cmake/rexglue_helpers.cmake
+@@ -48,8 +48,10 @@ function(rexglue_apply_target_settings target_name)
+     if(UNIX AND NOT APPLE)
+         # Large executable support
+         if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+-            target_link_options(${target_name} PRIVATE -Wl,--no-relax)
+-            target_compile_options(${target_name} PRIVATE -mcmodel=large)
++            if(NOT ANDROID)
++                target_link_options(${target_name} PRIVATE -Wl,--no-relax)
++                target_compile_options(${target_name} PRIVATE -mcmodel=large)
++            endif()
+         elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|ARM64")
+             target_compile_options(${target_name} PRIVATE -march=armv8-a)
+         endif()
+diff --git a/include/rex/main_android.h b/include/rex/main_android.h
+new file mode 100644
+index 0000000..8b4e23d
+--- /dev/null
++++ b/include/rex/main_android.h
+@@ -0,0 +1,12 @@
++#pragma once
++/**
++ ******************************************************************************
++ * Android helpers shared by core platform sources.
++ ******************************************************************************
++ */
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++#include <rex/system.h>
++#endif
+diff --git a/include/rex/system.h b/include/rex/system.h
+index 337bd8b..ebe3c67 100644
+--- a/include/rex/system.h
++++ b/include/rex/system.h
+@@ -20,6 +20,7 @@
+ namespace rex {
+ 
+ #if REX_PLATFORM_ANDROID
++int GetAndroidApiLevel();
+ bool InitializeAndroidSystemForApplicationContext();
+ void ShutdownAndroidSystem();
+ #endif
+diff --git a/include/rex/ui/android_entrypoint.h b/include/rex/ui/android_entrypoint.h
+new file mode 100644
+index 0000000..2839f09
+--- /dev/null
++++ b/include/rex/ui/android_entrypoint.h
+@@ -0,0 +1,28 @@
++#pragma once
++/**
++ ******************************************************************************
++ * ReXGlue Android entry point
++ ******************************************************************************
++ */
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++
++struct ANativeWindow;
++
++namespace rex {
++namespace ui {
++
++// Runs the registered ReXGlue windowed app (registered via REX_DEFINE_APP,
++// e.g. "mcla") on the calling thread, presenting into the supplied
++// ANativeWindow. Intended to be called from a JNI thread with the ANativeWindow
++// obtained from the Java Surface (ANativeWindow_fromSurface). Returns 0 on a
++// normal exit.
++int AndroidRunWindowedApp(ANativeWindow* window, const char* app_identifier, int argc,
++                          char** argv);
++
++}  // namespace ui
++}  // namespace rex
++
++#endif  // REX_PLATFORM_ANDROID
+diff --git a/include/rex/ui/surface_android.h b/include/rex/ui/surface_android.h
+new file mode 100644
+index 0000000..3f0f572
+--- /dev/null
++++ b/include/rex/ui/surface_android.h
+@@ -0,0 +1,51 @@
++#pragma once
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2021 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ */
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++#include <android/native_window.h>
++#endif
++
++#include <rex/ui/surface.h>
++
++namespace rex {
++namespace ui {
++
++#if REX_PLATFORM_ANDROID
++
++// Surface backed by an ANativeWindow owned by the Android host (typically the
++// Surface of a SurfaceView passed through ANativeWindow_fromSurface).
++class AndroidNativeWindowSurface final : public Surface {
++ public:
++  explicit AndroidNativeWindowSurface(ANativeWindow* window) : window_(window) {}
++
++  TypeIndex GetType() const override { return kTypeIndex_AndroidNativeWindow; }
++
++  ANativeWindow* window() const { return window_; }
++
++ protected:
++  bool GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const override;
++
++ private:
++  ANativeWindow* window_;
++};
++
++// Handoff of the ANativeWindow used by the SDL window layer when the host
++// provides the surface itself (for example a Java SurfaceView) instead of an
++// SDLActivity-owned window. The caller retains ownership and must keep the
++// window alive while the app runs.
++void SetAndroidNativeWindow(ANativeWindow* window);
++ANativeWindow* GetAndroidNativeWindow();
++
++#endif  // REX_PLATFORM_ANDROID
++
++}  // namespace ui
++}  // namespace rex
+diff --git a/include/rex/ui/windowed_app_context_sdl.h b/include/rex/ui/windowed_app_context_sdl.h
+index 23737b3..9565ba1 100644
+--- a/include/rex/ui/windowed_app_context_sdl.h
++++ b/include/rex/ui/windowed_app_context_sdl.h
+@@ -59,6 +59,7 @@ class SDLWindowedAppContext final : public WindowedAppContext {
+   uint32_t paint_event_type_ = 0;
+   uint32_t synchronously_handled_quit_events_ = 0;
+   bool event_watch_registered_ = false;
++  bool video_initialized_ = false;
+ };
+ 
+ }  // namespace rex::ui
+diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
+index 1ddafd0..41f666e 100644
+--- a/src/core/CMakeLists.txt
++++ b/src/core/CMakeLists.txt
+@@ -98,7 +98,15 @@ target_include_directories(rexcore PRIVATE
+     ${PROJECT_SOURCE_DIR}/thirdparty/cli11/include
+ )
+ 
+-if(APPLE)
++if(ANDROID)
++    find_library(REXCORE_ANDROID_LIB android REQUIRED)
++    find_library(REXCORE_LOG_LIB log REQUIRED)
++    target_link_libraries(rexcore PRIVATE
++        ${REXCORE_ANDROID_LIB}
++        ${REXCORE_LOG_LIB}
++        dl
++    )
++elseif(APPLE)
+     target_link_libraries(rexcore PRIVATE pthread)
+ elseif(UNIX)
+     target_link_libraries(rexcore PRIVATE pthread rt dl)
+diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
+index ef5bdf4..32f33ce 100644
+--- a/src/core/filesystem_posix.cpp
++++ b/src/core/filesystem_posix.cpp
+@@ -13,6 +13,7 @@
+ #include <stdio.h>
+ #include <string.h>
+ 
++#include <cerrno>
+ #include <iostream>
+ 
+ #include <fcntl.h>
+@@ -104,6 +105,15 @@ std::filesystem::path GetExecutableFolder() {
+ }
+ 
+ std::filesystem::path GetUserFolder() {
++#if REX_PLATFORM_ANDROID
++  if (auto home = rex::platform::env::get("HOME")) {
++    if (!home->empty()) {
++      return std::filesystem::path(*home);
++    }
++  }
++  return std::filesystem::path("/data/local/tmp");
++#endif
++
+   // get preferred data home
+   if (auto xdg = rex::platform::env::get("XDG_DATA_HOME")) {
+     return std::filesystem::path(*xdg);
+@@ -302,5 +312,22 @@ std::vector<FileInfo> ListFiles(const std::filesystem::path& path) {
+   return result;
+ }
+ 
++#if REX_PLATFORM_ANDROID
++void AndroidInitialize() {}
++
++void AndroidShutdown() {}
++
++bool IsAndroidContentUri(const std::string_view source) {
++  return source.starts_with("content://");
++}
++
++int OpenAndroidContentFileDescriptor(const std::string_view uri, const char* mode) {
++  (void)uri;
++  (void)mode;
++  errno = ENOSYS;
++  return -1;
++}
++#endif  // REX_PLATFORM_ANDROID
++
+ }  // namespace filesystem
+ }  // namespace rex
+diff --git a/src/core/memory_posix.cpp b/src/core/memory_posix.cpp
+index b52bf39..7d082d7 100644
+--- a/src/core/memory_posix.cpp
++++ b/src/core/memory_posix.cpp
+@@ -53,6 +53,8 @@
+ 
+ #include <linux/ashmem.h>
+ 
++#include <rex/main_android.h>
++
+ // TODO(tomc): Android or maybe na. idk
+ // #include "xenia/base/main_android.h"
+ #endif
+diff --git a/src/core/system_posix.cpp b/src/core/system_posix.cpp
+index 1655695..a1d7d42 100644
+--- a/src/core/system_posix.cpp
++++ b/src/core/system_posix.cpp
+@@ -8,10 +8,31 @@
+ 
+ #include <cstdio>
+ 
++#include <rex/platform.h>
+ #include <rex/system.h>
+ 
+ namespace rex {
+ 
++#if REX_PLATFORM_ANDROID
++int GetAndroidApiLevel() {
++  return __ANDROID_API__;
++}
++
++bool InitializeAndroidSystemForApplicationContext() {
++  return true;
++}
++
++void ShutdownAndroidSystem() {}
++#endif
++
++void LaunchWebBrowser(const std::string_view url) {
++  (void)url;
++}
++
++void LaunchFileExplorer(const std::filesystem::path& path) {
++  (void)path;
++}
++
+ // TODO(tomc): add linux support for showing a native message box
+ void ShowSimpleMessageBox(SimpleMessageBoxType type, std::string_view message) {
+   const char* level = "INFO";
+diff --git a/src/system/gpu_plugin_loader.cpp b/src/system/gpu_plugin_loader.cpp
+index 754fa13..1fc6510 100644
+--- a/src/system/gpu_plugin_loader.cpp
++++ b/src/system/gpu_plugin_loader.cpp
+@@ -55,7 +55,30 @@ std::vector<platform::DynamicLibrary>& LoadedPlugins() {
+ }  // namespace
+ 
+ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::string_view backend) {
+-  auto path = rex::filesystem::GetExecutableFolder() / PluginFileName(name);
++  const std::string file_name = PluginFileName(name);
++  platform::DynamicLibrary library;
++  std::filesystem::path path;
++#if REX_PLATFORM_ANDROID
++  // Android packages native libraries in the APK's lib/<abi> directory; the
++  // dynamic linker finds them by soname (no filesystem path next to an exe).
++  if (library.Load(file_name, platform::SymbolResolution::kImmediate)) {
++    path = file_name;
++  } else {
++    path = rex::filesystem::GetExecutableFolder() / file_name;
++    if (!std::filesystem::exists(path)) {
++      REXSYS_ERROR(
++          "GPU plugin '{}' not found (tried '{}' and {}). Package it in the APK's "
++          "native libraries (GPU_PLUGINS {} in rexglue_configure_target).",
++          name, file_name, path.string(), name);
++      return nullptr;
++    }
++    if (!library.Load(path, platform::SymbolResolution::kImmediate)) {
++      REXSYS_ERROR("GPU plugin '{}' failed to load: {}", name, path.string());
++      return nullptr;
++    }
++  }
++#else
++  path = rex::filesystem::GetExecutableFolder() / file_name;
+   if (!std::filesystem::exists(path)) {
+     REXSYS_ERROR(
+         "GPU plugin '{}' not found at {}. Stage it next to the executable "
+@@ -63,12 +86,11 @@ std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name, std::strin
+         name, path.string(), name);
+     return nullptr;
+   }
+-
+-  platform::DynamicLibrary library;
+   if (!library.Load(path, platform::SymbolResolution::kImmediate)) {
+     REXSYS_ERROR("GPU plugin '{}' failed to load: {}", name, path.string());
+     return nullptr;
+   }
++#endif
+ 
+   auto abi_version_fn = library.GetSymbol<GpuAbiVersionFn>(kGpuAbiVersionSymbol);
+   auto create_fn = library.GetSymbol<GpuCreateFn>(kGpuCreateSymbol);
+diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
+index 5bd3dc5..faa25b1 100644
+--- a/src/ui/CMakeLists.txt
++++ b/src/ui/CMakeLists.txt
+@@ -72,6 +72,10 @@ elseif(APPLE)
+     set(REXUI_PLATFORM_SOURCES
+         surface_mac.cpp
+     )
++elseif(ANDROID)
++    set(REXUI_PLATFORM_SOURCES
++        surface_android.cpp
++    )
+ else()
+     set(REXUI_PLATFORM_SOURCES
+         surface_gnulinux.cpp
+@@ -146,7 +150,14 @@ if(REXGLUE_USE_VULKAN)
+ endif()
+ 
+ # Platform-specific dependencies
+-if(UNIX AND NOT APPLE)
++if(ANDROID)
++    find_library(REXUI_ANDROID_LIB android REQUIRED)
++    find_library(REXUI_LOG_LIB log REQUIRED)
++    target_link_libraries(rexui PUBLIC
++        ${REXUI_ANDROID_LIB}
++        ${REXUI_LOG_LIB}
++    )
++elseif(UNIX AND NOT APPLE)
+     find_package(PkgConfig REQUIRED)
+     pkg_check_modules(X11_XCB REQUIRED x11-xcb)
+     # Required, not optional: vulkan/api.h pulls in <wayland-client.h> on every
+diff --git a/src/ui/rex_app.cpp b/src/ui/rex_app.cpp
+index b94fe9e..8122299 100644
+--- a/src/ui/rex_app.cpp
++++ b/src/ui/rex_app.cpp
+@@ -20,6 +20,7 @@
+ #include <rex/filesystem.h>
+ #include <rex/logging/sink.h>
+ #include <rex/logging.h>
++#include <rex/platform.h>
+ #include <rex/ui/overlay/achievement_toast.h>
+ #include <rex/ui/overlay/achievements_overlay.h>
+ #include <rex/ui/overlay/console_overlay.h>
+@@ -142,8 +143,15 @@ bool ReXApp::SetupEnvironment() {
+     metadata_dir = metadata_root_cvar;
+   }
+ 
++  std::filesystem::path config_path = exe_dir / (std::string(GetName()) + ".toml");
++#if REX_PLATFORM_ANDROID
++  if (const char* android_config_path = std::getenv("REX_ANDROID_CONFIG_PATH");
++      android_config_path && *android_config_path) {
++    config_path = android_config_path;
++  }
++#endif
+   PathConfig path_config{game_dir,  user_dir,     update_dir,
+-                         cache_dir, metadata_dir, exe_dir / (std::string(GetName()) + ".toml")};
++                         cache_dir, metadata_dir, std::move(config_path)};
+   OnConfigurePaths(path_config);
+   game_data_root_ = path_config.game_data_root;
+   user_data_root_ = path_config.user_data_root;
+@@ -168,7 +176,11 @@ bool ReXApp::SetupEnvironment() {
+                                         log_level_str, category_levels);
+   if (log_file_cvar.empty()) {
+     log_config.app_name = std::string(GetName());
++#if REX_PLATFORM_ANDROID
++    log_config.log_dir = (user_dir / "logs").string();
++#else
+     log_config.log_dir = (exe_dir / "logs").string();
++#endif
+   }
+ 
+   rex::InitLogging(log_config);
+@@ -502,6 +514,13 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
+   if (runtime_ && runtime_->kernel_state()) {
+     runtime_->kernel_state()->TerminateTitle();
+   }
++#if REX_PLATFORM_ANDROID
++  // The Android host embeds the runtime in an application process; return from
++  // the message loop instead of terminating the whole process.
++  REXLOG_INFO("Title terminated; stopping the UI loop.");
++  rex::FlushLogging();
++  app_context().QuitFromUIThread();
++#else
+   // Hard-exit rather than run subsystem teardown, which can deadlock on a host
+   // lock still held by a straggler TerminateTitle left running. Flush (not
+   // ShutdownLogging, which frees loggers a straggler may still use); the OS
+@@ -509,6 +528,7 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
+   REXLOG_INFO("Title terminated; hard-exiting process.");
+   rex::FlushLogging();
+   std::_Exit(0);
++#endif
+ }
+ 
+ bool ReXApp::OnCloseRequested(ui::UIEvent& e) {
+diff --git a/src/ui/surface_android.cpp b/src/ui/surface_android.cpp
+new file mode 100644
+index 0000000..a0cab32
+--- /dev/null
++++ b/src/ui/surface_android.cpp
+@@ -0,0 +1,54 @@
++/**
++ ******************************************************************************
++ * Xenia : Xbox 360 Emulator Research Project                                 *
++ ******************************************************************************
++ * Copyright 2021 Ben Vanik. All rights reserved.                             *
++ * Released under the BSD license - see LICENSE in the root for more details. *
++ ******************************************************************************
++ */
++
++#include <rex/platform.h>
++
++#if REX_PLATFORM_ANDROID
++
++#include <atomic>
++
++#include <android/native_window.h>
++
++#include <rex/ui/surface_android.h>
++
++namespace rex {
++namespace ui {
++
++namespace {
++
++std::atomic<ANativeWindow*> g_android_native_window{nullptr};
++
++}  // namespace
++
++bool AndroidNativeWindowSurface::GetSizeImpl(uint32_t& width_out, uint32_t& height_out) const {
++  if (!window_) {
++    return false;
++  }
++  const int width = ANativeWindow_getWidth(window_);
++  const int height = ANativeWindow_getHeight(window_);
++  if (width <= 0 || height <= 0) {
++    return false;
++  }
++  width_out = uint32_t(width);
++  height_out = uint32_t(height);
++  return true;
++}
++
++void SetAndroidNativeWindow(ANativeWindow* window) {
++  g_android_native_window.store(window, std::memory_order_release);
++}
++
++ANativeWindow* GetAndroidNativeWindow() {
++  return g_android_native_window.load(std::memory_order_acquire);
++}
++
++}  // namespace ui
++}  // namespace rex
++
++#endif  // REX_PLATFORM_ANDROID
+diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
+index 2251429..c9dfe91 100644
+--- a/src/ui/window_sdl.cpp
++++ b/src/ui/window_sdl.cpp
+@@ -35,6 +35,9 @@
+ #include <SDL3/SDL_metal.h>
+ 
+ #include <rex/ui/surface_mac.h>
++#elif REX_PLATFORM_ANDROID
++#include <android/native_window.h>
++#include <rex/ui/surface_android.h>
+ #else
+ #include <X11/Xlib-xcb.h>
+ #include <rex/ui/surface_gnulinux.h>
+@@ -134,6 +137,23 @@ WindowSDL::~WindowSDL() {
+ }
+ 
+ bool WindowSDL::OpenImpl() {
++#if REX_PLATFORM_ANDROID
++  // On Android the host may provide its own ANativeWindow (SurfaceView) and
++  // there is no SDLActivity-owned window to create.
++  if (ANativeWindow* android_window = GetAndroidNativeWindow()) {
++    const int width = ANativeWindow_getWidth(android_window);
++    const int height = ANativeWindow_getHeight(android_window);
++    WindowDestructionReceiver destruction_receiver(this);
++    if (width > 0 && height > 0) {
++      OnActualSizeUpdate(uint32_t(width), uint32_t(height), destruction_receiver);
++      if (destruction_receiver.IsWindowDestroyed()) {
++        return true;
++      }
++    }
++    OnFocusUpdate(true, destruction_receiver);
++    return true;
++  }
++#endif
+   // SDL window coordinates are physical pixels on Windows and X11. Cocoa
+   // uses logical points and applies the backing scale itself.
+   SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
+@@ -235,6 +255,8 @@ void* WindowSDL::GetNativeWindowHandle() const {
+   }
+   return SDL_GetPointerProperty(SDL_GetWindowProperties(sdl_window_),
+                                 SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
++#elif REX_PLATFORM_ANDROID
++  return GetAndroidNativeWindow();
+ #else
+   return nullptr;
+ #endif
+@@ -283,6 +305,11 @@ float WindowSDL::GetPixelDensity() const {
+ }
+ 
+ uint32_t WindowSDL::GetLatestDpiImpl() const {
++#if REX_PLATFORM_ANDROID
++  if (!sdl_window_) {
++    return GetMediumDpi();
++  }
++#endif
+   float scale = sdl_window_ ? SDL_GetWindowDisplayScale(sdl_window_)
+                             : SDL_GetDisplayContentScale(SDL_GetPrimaryDisplay());
+   if (scale <= 0.0f) {
+@@ -306,10 +333,16 @@ void WindowSDL::ApplyNewTitle() {
+ }
+ 
+ void WindowSDL::ApplyNewMouseCapture() {
++  if (!sdl_window_) {
++    return;
++  }
+   SDL_CaptureMouse(true);
+ }
+ 
+ void WindowSDL::ApplyNewMouseRelease() {
++  if (!sdl_window_) {
++    return;
++  }
+   SDL_CaptureMouse(false);
+ }
+ 
+@@ -334,6 +367,9 @@ void WindowSDL::ApplyNewCursorVisibility(CursorVisibility old_cursor_visibility)
+ }
+ 
+ void WindowSDL::ApplyCursorVisibilityNow() {
++  if (!sdl_window_) {
++    return;
++  }
+   switch (GetCursorVisibility()) {
+     case CursorVisibility::kVisible:
+       if (cursor_hide_timer_) {
+@@ -373,6 +409,25 @@ void WindowSDL::FocusImpl() {
+ }
+ 
+ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed_types) {
++#if REX_PLATFORM_ANDROID
++  if (allowed_types & Surface::kTypeFlag_AndroidNativeWindow) {
++    ANativeWindow* native_window = GetAndroidNativeWindow();
++    if (!native_window && sdl_window_) {
++      SDL_PropertiesID props = SDL_GetWindowProperties(sdl_window_);
++#ifdef SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER
++      native_window = static_cast<ANativeWindow*>(
++          SDL_GetPointerProperty(props, SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr));
++#else
++      native_window = static_cast<ANativeWindow*>(
++          SDL_GetPointerProperty(props, "SDL.window.android.window", nullptr));
++#endif
++    }
++    if (native_window) {
++      return std::make_unique<AndroidNativeWindowSurface>(native_window);
++    }
++  }
++  return nullptr;
++#else
+   if (!sdl_window_) {
+     return nullptr;
+   }
+@@ -420,6 +475,7 @@ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed
+   }
+ #endif
+   return nullptr;
++#endif
+ }
+ 
+ void WindowSDL::RequestPaintImpl() {
+@@ -428,6 +484,14 @@ void WindowSDL::RequestPaintImpl() {
+   if (paint_pending_.exchange(true, std::memory_order_acq_rel)) {
+     return;
+   }
++#if REX_PLATFORM_ANDROID
++  if (!sdl_window_) {
++    // No SDL window (the host supplies an ANativeWindow); run the paint on the
++    // UI loop through the context's pending function queue instead.
++    app_context().CallInUIThreadDeferred([this] { HandlePaintEvent(); });
++    return;
++  }
++#endif
+   SDL_Event event{};
+   event.type = sdl_app_context().paint_event_type();
+   event.user.windowID = sdl_window_id_;
+diff --git a/src/ui/windowed_app_context_sdl.cpp b/src/ui/windowed_app_context_sdl.cpp
+index dc0b4c2..a5d9041 100644
+--- a/src/ui/windowed_app_context_sdl.cpp
++++ b/src/ui/windowed_app_context_sdl.cpp
+@@ -15,6 +15,11 @@
+ #include <string>
+ #include <vector>
+ 
++#if defined(__ANDROID__)
++#include <chrono>
++#include <thread>
++#endif
++
+ #include <SDL3/SDL.h>
+ 
+ #include <rex/cvar.h>
+@@ -32,7 +37,7 @@ SDLWindowedAppContext::~SDLWindowedAppContext() {
+   // Execute leftover pending functions before the loop machinery goes away,
+   // mirroring the shutdown contract documented in WindowedAppContext.
+   ExecutePendingFunctionsFromUIThread();
+-  if (SDL_WasInit(SDL_INIT_VIDEO)) {
++  if (video_initialized_ && SDL_WasInit(SDL_INIT_VIDEO)) {
+     SDL_QuitSubSystem(SDL_INIT_VIDEO);
+   }
+ }
+@@ -51,9 +56,18 @@ bool SDLWindowedAppContext::Initialize() {
+     SDL_SetHint(SDL_HINT_VIDEO_DRIVER, requested_driver.c_str());
+   }
+   if (!SDL_InitSubSystem(SDL_INIT_VIDEO)) {
++#if REX_PLATFORM_ANDROID
++    // For a host-provided ANativeWindow (SurfaceView), no SDL video window or
++    // SDLActivity is needed. Continue with the polling message loop.
++    REXLOG_WARN("SDL video unavailable ({}); using ANativeWindow polling loop",
++                SDL_GetError());
++    return true;
++#else
+     REXLOG_ERROR("SDL_InitSubSystem(SDL_INIT_VIDEO) failed: {}", SDL_GetError());
+     return false;
++#endif
+   }
++  video_initialized_ = true;
+   const char* video_driver_in_use = SDL_GetCurrentVideoDriver();
+   REXLOG_INFO("SDL video driver: {}", video_driver_in_use ? video_driver_in_use : "unknown");
+   uint32_t first = SDL_RegisterEvents(2);
+@@ -72,6 +86,11 @@ bool SDLWindowedAppContext::Initialize() {
+ }
+ 
+ void SDLWindowedAppContext::NotifyUILoopOfPendingFunctions() {
++#if REX_PLATFORM_ANDROID
++  if (!video_initialized_) {
++    return;
++  }
++#endif
+   // SDL_PushEvent is thread-safe by SDL contract.
+   SDL_Event event{};
+   event.type = wakeup_event_type_;
+@@ -85,6 +104,15 @@ void SDLWindowedAppContext::PlatformQuitFromUIThread() {
+ }
+ 
+ int SDLWindowedAppContext::RunMainMessageLoop() {
++#if REX_PLATFORM_ANDROID
++  if (!video_initialized_) {
++    while (!HasQuitFromUIThread()) {
++      ExecutePendingFunctionsFromUIThread();
++      std::this_thread::sleep_for(std::chrono::milliseconds(1));
++    }
++    return EXIT_SUCCESS;
++  }
++#endif
+   while (!HasQuitFromUIThread()) {
+     SDL_Event event;
+     if (!SDL_WaitEvent(&event)) {
+diff --git a/src/ui/windowed_app_main_sdl.cpp b/src/ui/windowed_app_main_sdl.cpp
+index 77bb1dc..a72a5af 100644
+--- a/src/ui/windowed_app_main_sdl.cpp
++++ b/src/ui/windowed_app_main_sdl.cpp
+@@ -22,6 +22,13 @@
+ #include <rex/ui/windowed_app.h>
+ #include <rex/ui/windowed_app_context_sdl.h>
+ 
++#if REX_PLATFORM_ANDROID
++#include <android/native_window.h>
++
++#include <rex/ui/android_entrypoint.h>
++#include <rex/ui/surface_android.h>
++#endif
++
+ #if REX_PLATFORM_WIN32
+ #ifndef WIN32_LEAN_AND_MEAN
+ #define WIN32_LEAN_AND_MEAN
+@@ -36,7 +43,7 @@
+ 
+ namespace {
+ 
+-int RunWindowedApp(int argc, char** argv) {
++int RunWindowedApp(int argc, char** argv, const char* app_identifier = nullptr) {
+   auto remaining = rex::cvar::Init(argc, argv);
+   rex::cvar::ApplyEnvironment();
+   rex::InitLoggingEarly();
+@@ -55,7 +62,17 @@ int RunWindowedApp(int argc, char** argv) {
+     }
+ #endif
+ 
++#if REX_PLATFORM_ANDROID
++    auto creator = rex::ui::WindowedApp::GetCreator(app_identifier ? app_identifier : "mcla");
++    if (!creator) {
++      REXLOG_ERROR("Windowed app '{}' is not registered", app_identifier ? app_identifier : "mcla");
++      return EXIT_FAILURE;
++    }
++    std::unique_ptr<rex::ui::WindowedApp> app = creator(app_context);
++#else
++    (void)app_identifier;
+     std::unique_ptr<rex::ui::WindowedApp> app = rex::ui::GetWindowedAppCreator()(app_context);
++#endif
+ 
+     // Match remaining positional args to the app's expected options.
+     const auto& option_names = app->GetPositionalOptions();
+@@ -124,10 +141,26 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE hinstance_prev, LPWSTR comman
+   return RunWindowedApp(static_cast<int>(argv_ptrs.size()), argv_ptrs.data());
+ }
+ 
+-#else
++#elif !REX_PLATFORM_ANDROID
+ 
+ int main(int argc, char* argv[]) {
+   return RunWindowedApp(argc, argv);
+ }
+ 
+ #endif
++
++#if REX_PLATFORM_ANDROID
++namespace rex {
++namespace ui {
++
++int AndroidRunWindowedApp(ANativeWindow* window, const char* app_identifier, int argc,
++                          char** argv) {
++  SetAndroidNativeWindow(window);
++  const int result = RunWindowedApp(argc, argv, app_identifier);
++  SetAndroidNativeWindow(nullptr);
++  return result;
++}
++
++}  // namespace ui
++}  // namespace rex
++#endif

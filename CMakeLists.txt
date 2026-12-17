@@ -74,13 +74,30 @@ set(MCLA_SOURCES
     src/dev_pad.cpp
 )
 
-if(WIN32)
-    add_executable(mcla WIN32 ${MCLA_SOURCES})
+if(ANDROID)
+    add_library(mcla_android_runtime SHARED
+        ${MCLA_SOURCES}
+        android/port/mcla_android_runtime_example.cpp
+    )
+    target_compile_definitions(mcla_android_runtime PRIVATE
+        MCLA_ANDROID_RUNTIME_EXAMPLE_BUILD=1)
+    rexglue_setup_target(mcla_android_runtime GPU_PLUGINS xenos)
+    find_library(MCLA_ANDROID_LIB android REQUIRED)
+    find_library(MCLA_LOG_LIB log REQUIRED)
+    target_link_libraries(mcla_android_runtime PRIVATE
+        ${MCLA_ANDROID_LIB}
+        ${MCLA_LOG_LIB}
+    )
+    target_link_options(mcla_android_runtime PRIVATE "-Wl,-z,max-page-size=16384")
 else()
-    add_executable(mcla ${MCLA_SOURCES})
-endif()
+    if(WIN32)
+        add_executable(mcla WIN32 ${MCLA_SOURCES})
+    else()
+        add_executable(mcla ${MCLA_SOURCES})
+    endif()
 
-rexglue_setup_target(mcla)
+    rexglue_setup_target(mcla)
+endif()
 
 if(MINGW)
     # llvm-mingw leaves the DWARF line tables of the generated code

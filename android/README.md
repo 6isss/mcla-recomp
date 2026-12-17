@@ -26,16 +26,25 @@ APK with a native (NDK/C++20 + JNI) library and a Vulkan presentation probe.
     `MclaAndroidRunGame(ANativeWindow*, game_dir, config_path)` hook.
 - **Build outputs**: 16 KB-page-aligned (`-Wl,-z,max-page-size=16384`) native
   libs for arm64-v8a and x86_64; debug APK signed with the debug key.
+- **Full runtime integration (opt-in)**: `patches/rexglue-android-port.patch`
+  patches ReXGlue v0.10.0 for Android (`surface_android`, Android CMake
+  branches, ANativeWindow SDL window path, `AndroidRunWindowedApp` entry
+  point); the root `CMakeLists.txt` has an `ANDROID` target that builds
+  `libmcla_android_runtime.so` with `MclaAndroidRunGame` implemented in
+  `port/mcla_android_runtime_example.cpp`; the app CMake/Gradle can link and
+  stage that runtime into the APK with `-Pmcla.android.withRuntime=true`.
 
 ## What is not included
 
 The repository contains **no game code, assets or keys**. The recompiled game
 (`generated/default/`, ~29k functions) can only be generated locally with
-ReXGlue codegen from the user's own legally obtained Xbox 360 disc image, and
-the ReXGlue v0.10.0 SDK lacks a complete Android window/entry-point path
-(`surface_android.h` missing, CMake/SDL window code X11/Wayland-only). See
-[`port/README.md`](port/README.md) for the audited gap list and exact build
-order. Until that is done, the APK reports `MCLA_ANDROID_WITH_RUNTIME=OFF` and
+ReXGlue codegen from the user's own legally obtained Xbox 360 disc image.
+The SDK Android patch, runtime CMake target and entry point are provided in
+this fork, but building the full runtime still requires initializing the SDK
+third-party submodules, CMake 3.25+ for the SDK, and the generated sources;
+device testing remains outstanding. See [`port/README.md`](port/README.md) for
+the patch summary, exact build order and remaining limitations. Until the
+runtime is built, the default APK reports `MCLA_ANDROID_WITH_RUNTIME=OFF` and
 the "尝试启动游戏运行时" button explains what is missing after validating the
 game data.
 
@@ -52,6 +61,29 @@ cd android
 
 Artifact: `android/app/build/outputs/apk/debug/app-debug.apk`
 (copied to `android/dist/mcla-android-debug.apk` by `scripts/build_apk.sh`).
+
+### Full runtime build (opt-in)
+
+Requires the user's own disc image for `generated/default/`, initialized
+ReXGlue SDK submodules, the SDK patch applied, and CMake 3.25+ for the SDK.
+After following `port/README.md` steps 1–5, either let Gradle configure the
+runtime from the SDK source tree (CMake 3.25+ selected with
+`-Pmcla.android.cmakeVersion`) or point it at the prebuilt
+`libmcla_android_runtime.so`:
+
+```bash
+cd android
+./gradlew :app:assembleDebug \
+  -Pmcla.android.withRuntime=true \
+  -Pmcla.android.runtimeLib=/path/to/out/build/android-arm64/libmcla_android_runtime.so
+```
+
+`-Pmcla.android.runtimeExtraLibs="liba.so;libb.so"` can stage additional
+shared libraries next to the runtime; `librexruntime.so` and
+`librexgpu-xenos.so` in the runtime directory are copied automatically. A
+prebuilt `runtimeLib` is a single-ABI artifact, so `withRuntime=true` defaults
+the ABI filter to `arm64-v8a`; override with e.g.
+`-Pmcla.android.abis=arm64-v8a,x86_64` when per-ABI libraries are available.
 
 Host tests for the portable core (no Android device needed):
 
@@ -89,6 +121,7 @@ adb logcat -s MclaAndroid
 - `android/scripts/{build_apk.sh,run_host_tests.sh}`
 - `android/toolchain/android-arm64.cmake`
 - `android/port/{README.md,mcla_android_runtime_example.cpp}`
+- `patches/rexglue-android-port.patch` (ReXGlue SDK Android patch)
 
 ## Verified in this environment
 
@@ -99,11 +132,23 @@ adb logcat -s MclaAndroid
 - Host core tests pass: game folder validation (good/wrong title/missing),
   aspect calculations (16:9, 43:18, 2400×1080, 3440×1440, 3840×1080, portrait,
   empty display) and TOML writing/injection rejection.
+- `patches/rexglue-android-port.patch` applies cleanly (`git apply --check`) to
+  the ReXGlue v0.10.0 source tree; Android-specific SDK sources pass NDK Clang
+  syntax checks, as do `mcla_android_jni.cpp` (both with and without
+  `MCLA_ANDROID_WITH_RUNTIME`) and `mcla_android_runtime_example.cpp`.
+- The `MCLA_ANDROID_WITH_RUNTIME` Gradle path was exercised with a minimal
+  arm64 stub library exporting `MclaAndroidRunGame`: the APK packaged
+  `libmcla_android.so` (showing `U MclaAndroidRunGame`), the runtime stub and
+  `libc++_shared.so`, and passed `apksigner verify`. The real SDK runtime was
+  not linked.
 
 ## Not verified here
 
 - No Android device/emulator was available: UI rendering, SAF picker and the
   Vulkan surface probe were not executed at runtime (compile/link/package
   checks only).
-- The full game runtime cannot be built: no disc image is provided and the
-  ReXGlue Android port gaps in `port/README.md` remain.
+- The full game runtime was not compiled or run: no disc image is provided
+  (`generated/default/` absent), ReXGlue SDK third-party submodules are not
+  initialized, and the available CMake (3.22.1) is below the SDK's 3.25
+  requirement. See `port/README.md` for remaining device-lifecycle and input
+  integration work.
